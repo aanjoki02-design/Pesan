@@ -1,0 +1,109 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      BUILD_TOOLS: "35.0.0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Extract Pesan.zip
+        run: |
+          set -euo pipefail
+          test -f Pesan.zip || { echo "::error::Pesan.zip tidak ada di root repository"; exit 1; }
+          unzip -q Pesan.zip -d "$RUNNER_TEMP/src"
+          ROOT=$(dirname "$(find "$RUNNER_TEMP/src" -name settings.gradle.kts -print -quit)")
+          test -f "$ROOT/settings.gradle.kts" || { echo "::error::settings.gradle.kts tidak ditemukan di Pesan.zip"; exit 1; }
+          cp -a "$ROOT/." .
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Caches the Gradle distribution and dependencies; saved by runs on the default branch
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "8.11.1"
+          cache-provider: basic
+
+      - name: Install Android packages
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;$BUILD_TOOLS" >/dev/null || test -x "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner"
+
+      # Cargo crates, compiled Rust output, and cargo-ndk. A new key is saved when Cargo.lock changes.
+      - name: Cache Rust
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/cargo-ndk
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: rust-${{ runner.os }}-ndk3.5.4-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-ndk3.5.4-
+
+      - name: Install Rust target and cargo-ndk
+        run: |
+          rustup target add aarch64-linux-android
+          test -x "$HOME/.cargo/bin/cargo-ndk" || cargo install cargo-ndk --version 3.5.4 --locked
+
+      - name: Test native patcher
+        working-directory: rust
+        run: cargo test --locked
+
+      - name: Build native library (arm64-v8a)
+        working-directory: rust
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          cargo ndk -t arm64-v8a --platform 26 -o ../app/src/main/jniLibs build --release --locked
+
+      - name: Unit tests and release build
+        run: gradle --no-daemon --build-cache testReleaseUnitTest assembleRelease
+
+      # Pull requests (e.g. from forks) have no access to secrets: stop after build and tests
+      - name: Zipalign and sign
+        if: github.event_name != 'pull_request'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            [ -n "${!v}" ] || { echo "::error::Secret $v belum diisi"; exit 1; }
+          done
+          TOOLS="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          KS="$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$KS"' EXIT
+          echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+          mkdir -p dist
+          APK=dist/Pesan.apk
+          "$TOOLS/zipalign" -f -P 16 4 app/build/outputs/apk/release/app-release-unsigned.apk "$APK"
+          "$TOOLS/apksigner" sign --ks "$KS" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD "$APK"
+          "$TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          "$TOOLS/zipalign" -c -P 16 4 "$APK"
+          rm -f "$APK.idsig"
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
+        with:
+          name: Pesan
+          path: dist/
+          if-no-files-found: error
